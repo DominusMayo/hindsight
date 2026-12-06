@@ -690,13 +690,17 @@ def turn_document_id(turn_id: str) -> str:
 
 def _turn_of(messages: Any) -> str:
     """Id of the turn *messages* ends with: the ``submission_id`` the client sent with that user
-    message (Hermes keeps it in the row's display metadata), else the row's durable
+    message (Hermes keeps it in the row's display metadata), else the row's
+    ``gateway_input_owner`` (the gateway's own id of that input, also in the display metadata: a
+    turn the gateway started itself, such as a background process completing, has no submission
+    id, and a client reads this one off the transcript row), else the row's durable
     ``message_uid``. Empty when the host passed no transcript (an older Hermes)."""
     for message in reversed(messages or ()):
         if isinstance(message, dict) and message.get("role") == "user":
             meta = message.get("display_metadata")
-            submission = meta.get("submission_id") if isinstance(meta, dict) else None
-            return str(submission or message.get("message_uid") or "").strip()
+            meta = meta if isinstance(meta, dict) else {}
+            named = meta.get("submission_id") or meta.get("gateway_input_owner")
+            return str(named or message.get("message_uid") or "").strip()
     return ""
 
 

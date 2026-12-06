@@ -59,6 +59,30 @@ def test_a_turn_the_client_did_not_name_is_named_by_its_message_uid(provider):
     assert document_id == "turn:uid-9"
 
 
+def test_a_turn_the_gateway_started_is_named_by_its_input_owner(provider):
+    """A background process completing starts a turn with no submission id; the transcript row
+    carries the gateway's input owner, and a client reads it there."""
+    messages = _messages(None, uid="uid-7")
+    messages[-2]["display_metadata"] = {"gateway_input_owner": "owner-7", "display_text": "Background Process Finished"}
+    instance, fake = provider(TURN_DOCS)
+    instance.sync_turn("q", "a", messages=messages)
+    instance.shutdown()
+
+    [(document_id, _)] = _items(fake)
+    assert document_id == "turn:owner-7"
+
+
+def test_the_submission_id_wins_over_the_input_owner(provider):
+    messages = _messages("turn-A")
+    messages[-2]["display_metadata"]["gateway_input_owner"] = "owner-1"
+    instance, fake = provider(TURN_DOCS)
+    instance.sync_turn("q", "a", messages=messages)
+    instance.shutdown()
+
+    [(document_id, _)] = _items(fake)
+    assert document_id == "turn:turn-A"
+
+
 def test_without_a_transcript_the_turn_is_retained_as_before(provider):
     instance, fake = provider(TURN_DOCS)
     instance.sync_turn("q", "a")
