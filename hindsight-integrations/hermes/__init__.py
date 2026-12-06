@@ -677,6 +677,33 @@ def _event_timestamp() -> str:
     return event_time.isoformat(timespec="seconds")
 
 
+#: Prefix of the document id and tag that name one Hermes turn (``turn_documents``).
+TURN_PREFIX = "turn:"
+
+
+def turn_document_id(turn_id: str) -> str:
+    """Document id and tag of the turn *turn_id*: a client deletes the document (and the memories
+    extracted from it) to make the bank forget that turn, and finds the turn's other writes by tag."""
+    return f"{TURN_PREFIX}{turn_id}"
+
+
+def _turn_of(messages: Any) -> str:
+    """Id of the turn *messages* ends with: the ``submission_id`` the client sent with that user
+    message (Hermes keeps it in the row's display metadata), else the row's durable
+    ``message_uid``. Empty when the host passed no transcript (an older Hermes)."""
+    for message in reversed(messages or ()):
+        if isinstance(message, dict) and message.get("role") == "user":
+            meta = message.get("display_metadata")
+            submission = meta.get("submission_id") if isinstance(meta, dict) else None
+            return str(submission or message.get("message_uid") or "").strip()
+    return ""
+
+
+def _turn_query(text: Any) -> str:
+    """Whitespace-folded text a turn is matched by (``on_turn_start`` query vs ``sync_turn`` user text)."""
+    return " ".join(str(text or "").split())
+
+
 def _mint_document_id(session_id: str) -> str:
     """Per-process document id: reusing session_id alone overwrote the document on
     /resume (the reloaded session's first retain replaced the stored content)."""
@@ -801,6 +828,12 @@ class HindsightMemoryProvider(MemoryProvider):
         self._turn_counter = self._turn_index = 0
         self._session_turns: list[str] = []  # ALL turns for the session
         self._last_retained_turn_count = 0  # append-mode delta watermark
+        # turn_documents: each turn is its own document named after the turn, and the writes the
+        # agent makes during a turn (built-in memory mirror, hindsight_retain) wait for that turn
+        # to complete so they can carry its tag. One entry per turn started and not yet synced.
+        self._turn_documents = False
+        self._turn_lock = threading.Lock()
+        self._open_turns: list[dict[str, Any]] = []
         # Server-side async retain ops still in flight: aretain_batch returns on
         # *acceptance*, not durability, so the prefetch gates on these via
         # get_operation_status (a drained local queue is not a read-after-write signal).
@@ -1117,6 +1150,11 @@ class HindsightMemoryProvider(MemoryProvider):
                 "default": False,
             },
             {"key": "retain_every_n_turns", "description": "Retain every N turns (1 = every turn)", "default": 1},
+            {
+                "key": "turn_documents",
+                "description": "Retain each turn as its own document named turn:<turn id>, so a client can forget one turn by deleting its document",
+                "default": False,
+            },
             {
                 "key": "retain_async",
                 "description": "Process retain asynchronously on the Hindsight server",
@@ -1913,6 +1951,7 @@ class HindsightMemoryProvider(MemoryProvider):
         # A curated bank may not want MEMORY.md/USER.md notes copied in, in any context (#6725).
         self._mirror_builtin_memory = bool(cfg.get("mirror_builtin_memory", True))
         self._retain_every_n_turns = max(1, _parse_int_setting(cfg.get("retain_every_n_turns"), 1))
+        self._turn_documents = bool(cfg.get("turn_documents", False))
         self._retain_context = cfg.get("retain_context", _RETAIN_CONTEXT_DEFAULT)
         self._retain_async = cfg.get("retain_async", True)
         # On by default so the user SEES memory working whether or not the model
@@ -2394,7 +2433,14 @@ class HindsightMemoryProvider(MemoryProvider):
         )
 
     def _make_turn_retain_job(
-        self, turns: list[str], *, document_id: str, update_mode: str | None, label: str, track_ops: bool = True
+        self,
+        turns: list[str],
+        *,
+        document_id: str,
+        update_mode: str | None,
+        label: str,
+        track_ops: bool = True,
+        tags: list[str] | None = None,
     ) -> _PendingRetain:
         """The retain shipping *turns* as one document. Inputs are snapshotted NOW: the
         writer runs after later sync_turn() calls mutate _session_turns/_turn_index/_session_id."""
@@ -2411,13 +2457,14 @@ class HindsightMemoryProvider(MemoryProvider):
         # would flip the document's tag set and re-consolidate it from scratch.
         parent = self._parent_session_id if self._parent_session_id != self._session_id else ""
         lineage = (("session", self._session_id), ("parent", parent))
+        tags = [f"{kind}:{sid}" for kind, sid in lineage if sid] + list(tags or []) or None
         bank_ids = list(self._write_bank_ids)
         return _PendingRetain(
             item=self._build_retain_kwargs(
                 content,
                 context=_with_relayed_note(self._retain_context),
                 metadata=metadata,
-                tags=[f"{kind}:{sid}" for kind, sid in lineage if sid] or None,
+                tags=tags,
                 occurred_at=_event_timestamp(),
                 update_mode=update_mode,
             ),
@@ -2492,8 +2539,20 @@ class HindsightMemoryProvider(MemoryProvider):
         """Enqueue a retain for the current turn (non-blocking; writer thread). Dropped
         once shutdown() fired so post-exit retains never reach aiohttp during teardown.
         *turn_author* (``{"id", "name", "is_bot"}``) is who wrote the user side; *messages* is
-        Hermes' transcript so far, read only for this turn's tool calls. Hermes sends each only
-        to a signature that names it."""
+        Hermes' transcript so far, read for this turn's tool calls and, with ``turn_documents``,
+        for the turn's id. Hermes sends each only to a signature that names it.
+
+        With ``turn_documents`` and a transcript naming the turn, the turn and the writes held
+        back during it go out as the turn's own documents instead (see ``_retain_turn``)."""
+        if self._turn_documents and not self._shutting_down.is_set():
+            writes = self._claim_turn_writes(user_content)
+            if turn_id := _turn_of(messages):
+                if session_id:
+                    self._session_id = str(session_id).strip()
+                self._retain_turn(turn_id, user_content, assistant_content, writes, turn_author, messages)
+                return
+            for item in writes:  # no turn to file them under: write them as they would have been
+                self._write_item(item)
         why = (
             "auto_retain disabled"
             if not self._auto_retain
@@ -2580,6 +2639,85 @@ class HindsightMemoryProvider(MemoryProvider):
             context=f"Hermes built-in {target} memory entry",
             tags=["builtin-memory", f"builtin-target:{target}", f"builtin-action:{action}"],
         )
+        if not self._hold_for_turn(item):
+            self._write_item(item)
+
+    # -- turn documents ------------------------------------------------------------
+
+    def on_turn_start(self, turn_number: int, message: str, **kwargs: Any) -> None:
+        """Open the turn the agent's mid-turn writes are held for (``turn_documents`` only)."""
+        if not self._turn_documents:
+            return
+        with self._turn_lock:
+            self._open_turns.append({"query": _turn_query(message), "writes": []})
+
+    def _hold_for_turn(self, item: Dict[str, Any]) -> bool:
+        """Keep a mid-turn write until its turn completes, so it is filed under that turn. False
+        when there is nothing to hold it for: ``turn_documents`` off, or no turn open."""
+        if not self._turn_documents:
+            return False
+        with self._turn_lock:
+            if not self._open_turns:
+                return False
+            self._open_turns[-1]["writes"].append(item)
+        return True
+
+    def _claim_turn_writes(self, user_content: str) -> list[Dict[str, Any]]:
+        """Take the writes held for the turn being synced. That is the open turn whose query is
+        this user text, else the latest one: Hermes syncs every completed turn in order on its
+        background worker, so a later turn may already be open when this sync runs. Turns opened
+        before it never synced — Hermes skips interrupted turns — and their writes are dropped
+        with them: a partial turn is not durable truth."""
+        query = _turn_query(user_content)
+        with self._turn_lock:
+            turns = self._open_turns
+            if not turns:
+                return []
+            index = next(
+                (
+                    i
+                    for i in range(len(turns) - 1, -1, -1)
+                    if query and turns[i]["query"] and (turns[i]["query"] in query or query in turns[i]["query"])
+                ),
+                len(turns) - 1,
+            )
+            claimed = turns[index]["writes"]
+            dropped = sum(len(turn["writes"]) for turn in turns[:index])
+            del turns[: index + 1]
+        if dropped:
+            logger.debug("Hindsight: dropped %d write(s) of interrupted turn(s)", dropped)
+        return claimed
+
+    def _retain_turn(
+        self,
+        turn_id: str,
+        user_content: str,
+        assistant_content: str,
+        writes: list[Dict[str, Any]],
+        turn_author: Dict[str, Any] | None = None,
+        messages: List[Any] | None = None,
+    ) -> None:
+        """Retain the turn as document ``turn:<id>`` and each held write as ``turn:<id>:<n>``, all
+        tagged ``turn:<id>``. Never appended to: a document per turn is what lets a client forget
+        exactly one turn (deleting a document deletes the memories extracted from it)."""
+        name = turn_document_id(turn_id)
+        if self._auto_retain:
+            turn = json.dumps(
+                self._build_turn_messages(
+                    user_content, assistant_content, _bot_label(turn_author), _tool_call_lines(messages)
+                ),
+                ensure_ascii=False,
+            )
+            self._turn_counter = self._turn_index = self._turn_counter + 1
+            self._enqueue_retain(
+                self._make_turn_retain_job([turn], document_id=name, update_mode=None, label="retain-turn", tags=[name])
+            )
+        for number, item in enumerate(writes, 1):
+            tagged = {**item, "tags": _normalize_string_list(list(item.get("tags") or []) + [name])}
+            self._write_item(tagged, document_id=f"{name}:{number}")
+
+    def _write_item(self, item: Dict[str, Any], *, document_id: str | None = None) -> None:
+        """Queue one retain item for every write bank (the path ``on_memory_write`` takes)."""
         bank_ids = list(self._write_bank_ids)
         self._enqueue_retain(
             _PendingRetain(
@@ -2588,6 +2726,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 retain_async=self._retain_async,
                 operation_ids={bank_id: str(uuid.uuid4()) for bank_id in bank_ids},  # replay-safe resend (#5218)
                 label="builtin-memory",
+                document_id=document_id,
                 track_ops=False,
             )
         )
@@ -2641,6 +2780,8 @@ class HindsightMemoryProvider(MemoryProvider):
         item = self._build_retain_kwargs(
             content, context=context, tags=args.get("tags"), occurred_at=args.get("occurred_at")
         )
+        if self._hold_for_turn(item):
+            return "Memory queued for storage."
 
         def _write(bank_id: str) -> None:
             logger.debug(
