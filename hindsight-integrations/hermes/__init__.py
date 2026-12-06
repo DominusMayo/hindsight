@@ -34,6 +34,7 @@ from hermes_time import now as _hermes_now
 from tools.registry import tool_error
 from utils import read_json_or_empty
 
+from . import _vendor_path  # noqa: F401  (first: the client is imported from _vendor/)
 from .embedded import (
     _CLIENT_MODULES,
     _RETRIABLE_CONNECTION_MARKERS,
