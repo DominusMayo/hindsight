@@ -480,6 +480,14 @@ def _turn_of(messages: Any) -> str:
     return ""
 
 
+#: The built-in memory journal (``builtin_journal``), relative to the Hermes home: one JSON line per
+#: write the agent's built-in memory tool committed, oldest first.
+BUILTIN_JOURNAL = Path("hindsight") / "builtin-writes.jsonl"
+
+#: Lines the journal keeps; it is cut back to this many once it holds twice as many.
+BUILTIN_JOURNAL_KEEP = 1000
+
+
 def _turn_query(text: Any) -> str:
     """Whitespace-folded text a turn is matched by (``on_turn_start`` query vs ``sync_turn`` user text)."""
     return " ".join(str(text or "").split())
@@ -600,6 +608,10 @@ class HindsightMemoryProvider(MemoryProvider):
         # to complete so they can carry its tag. One entry per turn started and not yet synced.
         self._turn_documents = False
         self._turn_lock = threading.Lock()
+        # builtin_journal: every built-in memory write, with the entry it replaced or removed, kept
+        # in a file in the Hermes home so a client can undo the writes of a turn it took back.
+        self._builtin_journal = False
+        self._journal_lock = threading.Lock()
         self._open_turns: list[dict[str, Any]] = []
         # Server-side async retain ops still in flight: aretain_batch returns on
         # *acceptance*, not durability, so the prefetch gates on these via
@@ -878,6 +890,11 @@ class HindsightMemoryProvider(MemoryProvider):
             {
                 "key": "turn_documents",
                 "description": "Retain each turn as its own document named turn:<turn id>, so a client can forget one turn by deleting its document",
+                "default": False,
+            },
+            {
+                "key": "builtin_journal",
+                "description": "Journal every built-in memory write (with the entry it replaced or removed) to hindsight/builtin-writes.jsonl, so a client can undo the writes of a turn it took back",
                 "default": False,
             },
             {
@@ -1584,6 +1601,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._auto_retain = bool(cfg.get("auto_retain", True)) and not skip
         self._retain_every_n_turns = max(1, _parse_int_setting(cfg.get("retain_every_n_turns"), 1))
         self._turn_documents = bool(cfg.get("turn_documents", False))
+        self._builtin_journal = bool(cfg.get("builtin_journal", False))
         self._retain_context = cfg.get("retain_context", _RETAIN_CONTEXT_DEFAULT)
         self._retain_async = cfg.get("retain_async", True)
         # On by default so the user SEES memory working whether or not the model
@@ -2136,6 +2154,8 @@ class HindsightMemoryProvider(MemoryProvider):
         """Retain built-in memory adds and replaces (``target``: memory | user) on the writer
         thread, so an entry the agent later prunes from the size-capped file stays in the bank.
         Removals are not retained."""
+        if self._builtin_journal:
+            self._journal_builtin_write(action, target, content, metadata or {})
         if action not in ("add", "replace") or not content or self._shutting_down.is_set():
             return
         item = self._build_retain_kwargs(
@@ -2145,6 +2165,38 @@ class HindsightMemoryProvider(MemoryProvider):
         )
         if not self._hold_for_turn(item):
             self._write_item(item)
+
+    def _journal_builtin_write(self, action: str, target: str, content: str, metadata: Dict[str, Any]) -> None:
+        """Append the write to the built-in memory journal: what was written (``content``), what it
+        replaced or removed (``previous``) and the tool call that made it, which places it in the
+        transcript. Written at once and to disk, not to the bank: an interrupted turn's writes are
+        in the file too, and undoing them must not wait for the memory server."""
+        record = {
+            "at": time.time(),
+            "session_id": str(metadata.get("session_id") or self._session_id or ""),
+            "tool_call_id": str(metadata.get("tool_call_id") or ""),
+            "context": str(metadata.get("execution_context") or ""),
+            "action": action,
+            "target": target,
+            "content": content or "",
+            "previous": str(metadata.get("previous_content") or ""),
+        }
+        path = get_hermes_home() / BUILTIN_JOURNAL
+        line = json.dumps(record, ensure_ascii=False) + chr(10)
+        try:
+            with self._journal_lock:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as journal:
+                    journal.write(line)
+                    journal.flush()
+                    os.fsync(journal.fileno())
+                lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+                if len(lines) > 2 * BUILTIN_JOURNAL_KEEP:
+                    trimmed = path.with_suffix(".tmp")
+                    trimmed.write_text("".join(lines[-BUILTIN_JOURNAL_KEEP:]), encoding="utf-8")
+                    os.replace(trimmed, path)
+        except OSError as exc:
+            logger.warning("Hindsight: could not journal a built-in memory write: %s", exc)
 
     # -- turn documents ------------------------------------------------------------
 
